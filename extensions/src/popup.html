@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Type Toll</title>
+  <style>
+    body {
+      margin: 0;
+      width: 280px;
+      background: #0e1320;
+      color: #eef2ff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+      padding: 16px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .brand {
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 999px;
+    }
+    .pill.locked { background: rgba(251, 113, 133, 0.18); color: #fecdd3; }
+    .pill.unlocked { background: rgba(52, 211, 153, 0.18); color: #a7f3d0; }
+    .pill.offline { background: rgba(251, 191, 36, 0.2); color: #fde68a; }
+    .meta {
+      font-size: 12.5px;
+      color: #94a3b8;
+      line-height: 1.5;
+      margin-bottom: 14px;
+    }
+    button {
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 9px;
+      border: 1px solid #313d5c;
+      background: #6366f1;
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.danger {
+      background: rgba(251, 113, 133, 0.2);
+      border-color: rgba(251, 113, 133, 0.45);
+      color: #fecdd3;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <span class="brand">Type Toll</span>
+    <span id="status-pill" class="pill locked">LOCKED</span>
+  </div>
+  <div id="meta" class="meta">Checking status...</div>
+  <button id="action-btn" disabled>Loading...</button>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,57 @@
+[package]
+name = "type-toll"
+version = "0.1.0"
+description = "Lightweight rotating-passage website blocker"
+authors = ["Type Toll"]
+edition = "2021"
+
+[lib]
+name = "type_toll_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+url = "2"
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sherpa-onnx = "2"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "alternative-backend", "api-17"] }
+rspanphon = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "native-tls"] }
+tar = "0.4"
+bzip2-rs = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_LibraryLoader",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_Registry",
+] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Type Toll — Blocked (Fail-Closed)</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: #0b0e17;
+      color: #eef2ff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    }
+    .card {
+      max-width: 520px;
+      background: #141a2b;
+      border: 1px solid #26314c;
+      border-radius: 16px;
+      padding: 26px 28px;
+      text-align: center;
+    }
+    h1 { margin: 0 0 10px 0; font-size: 20px; }
+    p { margin: 0 0 14px 0; color: #94a3b8; font-size: 14px; line-height: 1.55; }
+    .url {
+      background: #0c101d;
+      border: 1px solid #26314c;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-family: Consolas, monospace;
+      font-size: 12.5px;
+      color: #cbd5e1;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Site Blocked — Type Toll App Offline</h1>
+    <p>
+      The Type Toll desktop app isn't currently running, so your blocklist stays locked
+      automatically. Launch <strong>Type Toll</strong> to take a typing challenge and unlock.
+    </p>
+    <div id="blocked-url" class="url"></div>
+  </main>
+  <script src="blocked.js"></script>
+</body>
+</html>
