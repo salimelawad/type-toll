@@ -266,6 +266,12 @@ export type IssuedChallenge =
       options: string[];
       correctCount: number;
       groupLabel?: string;
+      answeredWrong?: boolean;
+      selectedIndices?: number[];
+      correctIndices?: number[];
+      explanation?: string;
+      targetLen?: number;
+      maxAllowedErrors?: number;
     };
 
 export interface McqAnswerResult {

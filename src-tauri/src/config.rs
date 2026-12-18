@@ -108,6 +108,37 @@ pub struct WatchedBrowser {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PendingChallengeKind {
+    #[serde(rename_all = "camelCase")]
+    Passage {
+        passage_id: String,
+        passage_title: String,
+        passage_text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Mcq {
+        question_id: String,
+        question: String,
+        #[serde(default)]
+        group_label: Option<String>,
+        options: Vec<McqOption>,
+        explanation: String,
+        #[serde(default)]
+        answered_wrong: bool,
+        #[serde(default)]
+        selected_indices: Vec<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChallenge {
+    pub challenge_id: String,
+    pub kind: PendingChallengeKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub onboarding_complete: bool,
@@ -122,6 +153,8 @@ pub struct AppConfig {
     pub watched_browsers: Vec<WatchedBrowser>,
     #[serde(default)]
     pub voice: VoiceConfig,
+    #[serde(default)]
+    pub pending_challenge: Option<PendingChallenge>,
 }
 
 pub fn default_watched_browsers() -> Vec<WatchedBrowser> {
@@ -211,6 +244,7 @@ impl Default for AppConfig {
             mcq_attempts: Vec::new(),
             watched_browsers: default_watched_browsers(),
             voice: VoiceConfig::default(),
+            pending_challenge: None,
         }
     }
 }

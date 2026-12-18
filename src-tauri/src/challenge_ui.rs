@@ -1188,8 +1188,13 @@ pub const CHALLENGE_HTML: &str = r##"<!doctype html>
         });
         const data = await res.json();
         if (!res.ok) {
-          feedback.textContent = data.error || "Unable to submit answer.";
+          const errText = data.error || "Unable to submit answer.";
+          feedback.textContent = errText;
           feedback.className = "feedback err";
+          if (/already answered incorrectly|already completed|no longer active/i.test(errText)) {
+            await loadChallenge(true);
+            return;
+          }
           submitBtn.disabled = false;
           return;
         }
@@ -1252,8 +1257,13 @@ pub const CHALLENGE_HTML: &str = r##"<!doctype html>
         });
         const data = await res.json();
         if (!res.ok) {
-          feedback.textContent = data.error || "Unable to verify text.";
+          const errText = data.error || "Unable to verify text.";
+          feedback.textContent = errText;
           feedback.className = "feedback err";
+          if (/already completed|no longer active/i.test(errText)) {
+            await loadChallenge(true);
+            return;
+          }
           submitBtn.disabled = false;
           return;
         }
@@ -1312,11 +1322,9 @@ pub const CHALLENGE_HTML: &str = r##"<!doctype html>
         if (!keepFeedback) feedback.className = "feedback";
 
         if (data.kind === "mcq") {
-          mode = "mcq";
           requiredCorrectCount = Math.max(1, data.correctCount || 1);
-          selectedOptionIndices = new Set();
+          selectedOptionIndices = new Set(data.selectedIndices || []);
           mcqSection.style.display = "block";
-          typingSection.style.display = "none";
           if (data.groupLabel) {
             mcqGroupBadge.textContent = data.groupLabel;
             mcqGroupBadge.style.display = "inline-flex";
@@ -1326,32 +1334,57 @@ pub const CHALLENGE_HTML: &str = r##"<!doctype html>
           mcqQuestion.textContent = data.question;
           mcqOptions.innerHTML = "";
           const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+          const alreadyWrong = Boolean(data.answeredWrong && data.explanation);
+          const correctSet = new Set(data.correctIndices || []);
           data.options.forEach((optText, idx) => {
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "mcq-opt";
             btn.innerHTML = `<span class="opt-letter">${letters[idx] || idx + 1}</span><span>${escapeHtml(optText)}</span>`;
-            btn.addEventListener("click", () => {
-              if (mode !== "mcq") return;
-              if (requiredCorrectCount > 1) {
-                if (selectedOptionIndices.has(idx)) {
-                  selectedOptionIndices.delete(idx);
-                } else if (selectedOptionIndices.size < requiredCorrectCount) {
-                  selectedOptionIndices.add(idx);
+            if (alreadyWrong) {
+              btn.disabled = true;
+              if (correctSet.has(idx)) btn.classList.add("correct");
+              else if (selectedOptionIndices.has(idx)) btn.classList.add("wrong");
+            } else {
+              btn.addEventListener("click", () => {
+                if (mode !== "mcq") return;
+                if (requiredCorrectCount > 1) {
+                  if (selectedOptionIndices.has(idx)) {
+                    selectedOptionIndices.delete(idx);
+                  } else if (selectedOptionIndices.size < requiredCorrectCount) {
+                    selectedOptionIndices.add(idx);
+                  }
+                } else {
+                  selectedOptionIndices = new Set([idx]);
                 }
-              } else {
-                selectedOptionIndices = new Set([idx]);
-              }
-              updateMcqSelectionUi();
-            });
+                updateMcqSelectionUi();
+              });
+            }
             mcqOptions.appendChild(btn);
           });
-          updateMcqSelectionUi();
-          hintText.textContent =
-            requiredCorrectCount > 1
-              ? `Pick all ${requiredCorrectCount} correct answers for instant +5 min, or type/read the explanation if wrong.`
-              : "Answer correctly for instant +5 min, or type/read the explanation if wrong.";
-          updateSubmitLabel();
+
+          if (alreadyWrong) {
+            mode = "mcq-fallback";
+            mcqSelectHint.style.display = "none";
+            targetText = data.explanation;
+            maxAllowedErrors = data.maxAllowedErrors ?? Math.floor((targetText.length * 5) / 100);
+            passageTitle.textContent = "Incorrect — Type or read the explanation aloud to earn your time";
+            typingSection.style.display = "block";
+            input.value = "";
+            input.disabled = false;
+            updateSubmitLabel();
+            updateModeUi();
+            if (inputMode === "type") input.focus();
+          } else {
+            mode = "mcq";
+            typingSection.style.display = "none";
+            updateMcqSelectionUi();
+            hintText.textContent =
+              requiredCorrectCount > 1
+                ? `Pick all ${requiredCorrectCount} correct answers for instant +5 min, or type/read the explanation if wrong.`
+                : "Answer correctly for instant +5 min, or type/read the explanation if wrong.";
+            updateSubmitLabel();
+          }
         } else {
           mode = "passage";
           mcqSection.style.display = "none";

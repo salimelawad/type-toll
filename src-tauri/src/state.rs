@@ -10,8 +10,8 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::config::{
-    save_config, AppConfig, BlockedSite, McqAttempt, McqQuestion, Passage, VoiceConfig,
-    WatchedBrowser,
+    save_config, AppConfig, BlockedSite, McqAttempt, McqQuestion, Passage, PendingChallenge,
+    PendingChallengeKind, VoiceConfig, WatchedBrowser,
 };
 use crate::mcq::{parse_mcq_line, McqOption};
 use crate::stats::{
@@ -29,26 +29,6 @@ pub const MAX_MINUTES_PER_UNLOCK: u32 = 5;
 pub enum LockMode {
     Locked,
     UnlockedUntil(DateTime<Utc>),
-}
-
-#[derive(Debug, Clone)]
-pub enum ActiveChallengeKind {
-    Passage {
-        passage_text: String,
-    },
-    Mcq {
-        question_id: String,
-        group_label: Option<String>,
-        options: Vec<McqOption>,
-        explanation: String,
-        answered_wrong: bool,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct ActiveChallenge {
-    pub kind: ActiveChallengeKind,
-    pub created_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +132,18 @@ pub enum IssuedChallenge {
         correct_count: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         group_label: Option<String>,
+        #[serde(default)]
+        answered_wrong: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selected_indices: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        correct_indices: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explanation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_len: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_allowed_errors: Option<usize>,
     },
 }
 
@@ -176,7 +168,7 @@ struct InnerState {
     server_listening: bool,
     server_error: Option<String>,
     heartbeats: HashMap<String, BrowserHeartbeat>,
-    challenges: HashMap<String, ActiveChallenge>,
+    last_completed_source_id: Option<String>,
     ui_change_callback: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -200,7 +192,7 @@ impl AppState {
                 server_listening: false,
                 server_error: None,
                 heartbeats: HashMap::new(),
-                challenges: HashMap::new(),
+                last_completed_source_id: None,
                 ui_change_callback: None,
             }),
             sync_tx,
@@ -244,14 +236,113 @@ impl AppState {
         Ok(updated)
     }
 
+    fn pending_source_id(pending: &PendingChallenge) -> &str {
+        match &pending.kind {
+            PendingChallengeKind::Passage { passage_id, .. } => passage_id,
+            PendingChallengeKind::Mcq { question_id, .. } => question_id,
+        }
+    }
+
+    fn is_pending_challenge_valid(cfg: &AppConfig, pending: &PendingChallenge) -> bool {
+        match &pending.kind {
+            PendingChallengeKind::Passage { passage_id, .. } => {
+                cfg.passages.iter().any(|p| p.id == *passage_id)
+            }
+            PendingChallengeKind::Mcq { question_id, .. } => {
+                cfg.mcq_questions.iter().any(|q| q.id == *question_id)
+            }
+        }
+    }
+
+    fn prune_orphaned_pending_challenge(cfg: &mut AppConfig) {
+        if let Some(pending) = cfg.pending_challenge.as_ref() {
+            if !Self::is_pending_challenge_valid(cfg, pending) {
+                cfg.pending_challenge = None;
+            }
+        }
+    }
+
+    fn pending_to_issued(pending: &PendingChallenge) -> IssuedChallenge {
+        match &pending.kind {
+            PendingChallengeKind::Passage {
+                passage_title,
+                passage_text,
+                ..
+            } => {
+                let target_len = passage_text.chars().count();
+                let max_allowed_errors = (target_len * 5) / 100;
+                IssuedChallenge::Passage {
+                    challenge_id: pending.challenge_id.clone(),
+                    passage_title: passage_title.clone(),
+                    passage_text: passage_text.clone(),
+                    target_len,
+                    max_allowed_errors,
+                }
+            }
+            PendingChallengeKind::Mcq {
+                question,
+                group_label,
+                options,
+                explanation,
+                answered_wrong,
+                selected_indices,
+                ..
+            } => {
+                let correct_count = options.iter().filter(|o| o.correct).count();
+                let option_texts: Vec<String> = options.iter().map(|o| o.text.clone()).collect();
+                if *answered_wrong {
+                    let correct_indices: Vec<usize> = options
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, o)| if o.correct { Some(i) } else { None })
+                        .collect();
+                    let exp_len = explanation.chars().count();
+                    let max_err = (exp_len * 5) / 100;
+                    IssuedChallenge::Mcq {
+                        challenge_id: pending.challenge_id.clone(),
+                        question: question.clone(),
+                        options: option_texts,
+                        correct_count,
+                        group_label: group_label.clone(),
+                        answered_wrong: true,
+                        selected_indices: selected_indices.clone(),
+                        correct_indices,
+                        explanation: Some(explanation.clone()),
+                        target_len: Some(exp_len),
+                        max_allowed_errors: Some(max_err),
+                    }
+                } else {
+                    IssuedChallenge::Mcq {
+                        challenge_id: pending.challenge_id.clone(),
+                        question: question.clone(),
+                        options: option_texts,
+                        correct_count,
+                        group_label: group_label.clone(),
+                        answered_wrong: false,
+                        selected_indices: Vec::new(),
+                        correct_indices: Vec::new(),
+                        explanation: None,
+                        target_len: None,
+                        max_allowed_errors: None,
+                    }
+                }
+            }
+        }
+    }
+
     pub fn get_active_challenge_text(&self, challenge_id: &str) -> Result<String, String> {
         let guard = self.inner.read().unwrap();
-        let challenge = guard.challenges.get(challenge_id).ok_or_else(|| {
-            "Challenge expired or invalid. Please reload for a fresh passage.".to_string()
-        })?;
+        let challenge = guard
+            .config
+            .pending_challenge
+            .as_ref()
+            .filter(|c| c.challenge_id == challenge_id)
+            .ok_or_else(|| {
+                "This challenge was already completed or is no longer active. Reload to load the current challenge.".to_string()
+            })?;
         match &challenge.kind {
-            ActiveChallengeKind::Passage { passage_text } => Ok(passage_text.clone()),
-            ActiveChallengeKind::Mcq {
+            PendingChallengeKind::Passage { passage_text, .. } => Ok(passage_text.clone()),
+            PendingChallengeKind::Mcq {
                 explanation,
                 answered_wrong,
                 ..
@@ -273,19 +364,34 @@ impl AppState {
     ) -> Result<(u32, Option<i64>), String> {
         let (added, rem) = {
             let mut guard = self.inner.write().unwrap();
-            let valid = match guard.challenges.get(challenge_id) {
+            let completed_source_id = match guard
+                .config
+                .pending_challenge
+                .as_ref()
+                .filter(|c| c.challenge_id == challenge_id)
+            {
                 Some(ch) => match &ch.kind {
-                    ActiveChallengeKind::Passage { .. } => true,
-                    ActiveChallengeKind::Mcq { answered_wrong, .. } => *answered_wrong,
+                    PendingChallengeKind::Passage { passage_id, .. } => Some(passage_id.clone()),
+                    PendingChallengeKind::Mcq {
+                        question_id,
+                        answered_wrong,
+                        ..
+                    } if *answered_wrong => Some(question_id.clone()),
+                    _ => None,
                 },
-                None => false,
+                None => None,
             };
-            if !valid {
+            let Some(source_id) = completed_source_id else {
                 return Err(
-                    "Challenge expired or already completed. Reload for a fresh passage.".into(),
+                    "Challenge already completed or invalid. Reload for the current challenge."
+                        .into(),
                 );
+            };
+            guard.last_completed_source_id = Some(source_id);
+            guard.config.pending_challenge = None;
+            if let Err(e) = save_config(&guard.config) {
+                tracing::warn!("Failed to clear persisted pending challenge: {}", e);
             }
-            guard.challenges.remove(challenge_id);
             let mins = Self::apply_unlock_minutes(&mut guard, Some(duration_minutes));
             let rem = match guard.lock_mode {
                 LockMode::UnlockedUntil(until) => Some((until - Utc::now()).num_seconds().max(0)),
@@ -487,75 +593,87 @@ impl AppState {
 
     pub fn issue_challenge(&self) -> Result<IssuedChallenge, String> {
         let mut guard = self.inner.write().unwrap();
-        let total = guard.config.passages.len() + guard.config.mcq_questions.len();
+        let passage_count = guard.config.passages.len();
+        let total = passage_count + guard.config.mcq_questions.len();
         if total == 0 {
+            if guard.config.pending_challenge.take().is_some() {
+                let _ = save_config(&guard.config);
+            }
             return Err(
                 "No passages or MC questions configured yet. Add one in Type Toll first.".into(),
             );
         }
 
-        // Prune stale challenges older than 30 minutes
-        guard
-            .challenges
-            .retain(|_, c| c.created_at.elapsed() < Duration::from_secs(1800));
+        // Reuse the single persisted active challenge across all tabs, browsers,
+        // the desktop app, and restarts until the user actually completes it.
+        if let Some(pending) = guard.config.pending_challenge.as_ref() {
+            if Self::is_pending_challenge_valid(&guard.config, pending) {
+                return Ok(Self::pending_to_issued(pending));
+            }
+            guard.config.pending_challenge = None;
+        }
 
         let mut rng = rand::thread_rng();
-        let pick = rng.gen_range(0..total);
+        let last_id = guard.last_completed_source_id.as_deref();
+        let mut candidates: Vec<usize> = (0..total).collect();
+        if total > 1 {
+            if let Some(avoid_id) = last_id {
+                let filtered: Vec<usize> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        let source_id = if idx < passage_count {
+                            guard.config.passages[idx].id.as_str()
+                        } else {
+                            guard.config.mcq_questions[idx - passage_count].id.as_str()
+                        };
+                        source_id != avoid_id
+                    })
+                    .collect();
+                if !filtered.is_empty() {
+                    candidates = filtered;
+                }
+            }
+        }
+
+        let pick = candidates[rng.gen_range(0..candidates.len())];
         let challenge_id = Uuid::new_v4().to_string();
 
-        if pick < guard.config.passages.len() {
+        let pending = if pick < passage_count {
             let passage = guard.config.passages[pick].clone();
-            let target_len = passage.text.chars().count();
-            let max_allowed_errors = (target_len * 5) / 100;
-
-            guard.challenges.insert(
-                challenge_id.clone(),
-                ActiveChallenge {
-                    kind: ActiveChallengeKind::Passage {
-                        passage_text: passage.text.clone(),
-                    },
-                    created_at: Instant::now(),
-                },
-            );
-
-            Ok(IssuedChallenge::Passage {
+            PendingChallenge {
                 challenge_id,
-                passage_title: passage.title,
-                passage_text: passage.text,
-                target_len,
-                max_allowed_errors,
-            })
+                kind: PendingChallengeKind::Passage {
+                    passage_id: passage.id,
+                    passage_title: passage.title,
+                    passage_text: passage.text,
+                },
+            }
         } else {
-            let mcq_idx = pick - guard.config.passages.len();
+            let mcq_idx = pick - passage_count;
             let mcq = guard.config.mcq_questions[mcq_idx].clone();
             let mut shuffled = mcq.options.clone();
             shuffled.shuffle(&mut rng);
-            let correct_count = shuffled.iter().filter(|o| o.correct).count();
-            let option_texts: Vec<String> = shuffled.iter().map(|o| o.text.clone()).collect();
-            let group_label = mcq.batch_label.clone();
-
-            guard.challenges.insert(
-                challenge_id.clone(),
-                ActiveChallenge {
-                    kind: ActiveChallengeKind::Mcq {
-                        question_id: mcq.id,
-                        group_label: group_label.clone(),
-                        options: shuffled,
-                        explanation: mcq.explanation,
-                        answered_wrong: false,
-                    },
-                    created_at: Instant::now(),
-                },
-            );
-
-            Ok(IssuedChallenge::Mcq {
+            PendingChallenge {
                 challenge_id,
-                question: mcq.question,
-                options: option_texts,
-                correct_count,
-                group_label,
-            })
+                kind: PendingChallengeKind::Mcq {
+                    question_id: mcq.id,
+                    question: mcq.question,
+                    group_label: mcq.batch_label,
+                    options: shuffled,
+                    explanation: mcq.explanation,
+                    answered_wrong: false,
+                    selected_indices: Vec::new(),
+                },
+            }
+        };
+
+        let issued = Self::pending_to_issued(&pending);
+        guard.config.pending_challenge = Some(pending);
+        if let Err(e) = save_config(&guard.config) {
+            tracing::warn!("Failed to persist active challenge: {}", e);
         }
+        Ok(issued)
     }
 
     fn apply_unlock_minutes(guard: &mut InnerState, duration_minutes: Option<u32>) -> u32 {
@@ -584,25 +702,32 @@ impl AppState {
         let mut notify = false;
         let result = {
             let mut guard = self.inner.write().unwrap();
-            let Some(challenge) = guard.challenges.get_mut(challenge_id) else {
+            let Some(challenge) = guard
+                .config
+                .pending_challenge
+                .as_mut()
+                .filter(|c| c.challenge_id == challenge_id)
+            else {
                 return Err(
-                    "Challenge expired or invalid. Please reload for a fresh question.".into(),
+                    "This challenge was already completed or is no longer active. Reload to load the current question.".into(),
                 );
             };
 
-            let ActiveChallengeKind::Mcq {
+            let PendingChallengeKind::Mcq {
                 question_id,
                 group_label,
                 options,
                 explanation,
                 answered_wrong,
+                selected_indices: saved_selected_indices,
+                ..
             } = &mut challenge.kind
             else {
                 return Err("This challenge is a typing passage, not a multiple-choice question.".into());
             };
 
             if *answered_wrong {
-                return Err("Already answered incorrectly. Type the explanation below to unlock.".into());
+                return Err("Already answered incorrectly. Type or read the explanation below to unlock.".into());
             }
 
             if selected_indices.is_empty() {
@@ -630,23 +755,29 @@ impl AppState {
 
             if !is_correct {
                 *answered_wrong = true;
+                *saved_selected_indices = selected_sorted;
             }
 
             // Record every MCQ attempt for accuracy tracking & weakest-question analysis
             guard.config.mcq_attempts.push(McqAttempt {
                 id: Uuid::new_v4().to_string(),
-                question_id: recorded_question_id,
+                question_id: recorded_question_id.clone(),
                 group_label: recorded_group_label,
                 correct: is_correct,
                 answered_at: Utc::now(),
                 local_date: Local::now().format("%Y-%m-%d").to_string(),
             });
+
+            if is_correct {
+                guard.last_completed_source_id = Some(recorded_question_id);
+                guard.config.pending_challenge = None;
+            }
+
             if let Err(e) = save_config(&guard.config) {
-                tracing::warn!("Failed to persist MCQ attempt history: {}", e);
+                tracing::warn!("Failed to persist MCQ attempt and challenge state: {}", e);
             }
 
             if is_correct {
-                guard.challenges.remove(challenge_id);
                 let added = Self::apply_unlock_minutes(&mut guard, duration_minutes);
                 let rem = match guard.lock_mode {
                     LockMode::UnlockedUntil(until) => {
@@ -705,14 +836,16 @@ impl AppState {
         let target_text = {
             let guard = self.inner.read().unwrap();
             let challenge = guard
-                .challenges
-                .get(challenge_id)
+                .config
+                .pending_challenge
+                .as_ref()
+                .filter(|c| c.challenge_id == challenge_id)
                 .ok_or_else(|| {
-                    "Challenge expired or invalid. Please reload for a fresh passage.".to_string()
+                    "This challenge was already completed or is no longer active. Reload to load the current challenge.".to_string()
                 })?;
             match &challenge.kind {
-                ActiveChallengeKind::Passage { passage_text } => passage_text.clone(),
-                ActiveChallengeKind::Mcq {
+                PendingChallengeKind::Passage { passage_text, .. } => passage_text.clone(),
+                PendingChallengeKind::Mcq {
                     explanation,
                     answered_wrong,
                     ..
@@ -729,7 +862,21 @@ impl AppState {
         if eval.passed {
             self.voice.stop_session(Some(challenge_id));
             let mut guard = self.inner.write().unwrap();
-            guard.challenges.remove(challenge_id);
+            let Some(active) = guard
+                .config
+                .pending_challenge
+                .as_ref()
+                .filter(|c| c.challenge_id == challenge_id)
+            else {
+                return Err(
+                    "This challenge was already completed in another tab or window. Reload for the next challenge.".into(),
+                );
+            };
+            guard.last_completed_source_id = Some(Self::pending_source_id(active).to_string());
+            guard.config.pending_challenge = None;
+            if let Err(e) = save_config(&guard.config) {
+                tracing::warn!("Failed to clear persisted pending challenge: {}", e);
+            }
             let mins = Self::apply_unlock_minutes(&mut guard, duration_minutes);
             drop(guard);
             tracing::info!("Typing challenge passed! Added +{} minute(s) to unlock timer", mins);
@@ -983,6 +1130,7 @@ impl AppState {
                 .config
                 .passages
                 .retain(|p| p.batch_id.as_deref() != Some(batch_id));
+            Self::prune_orphaned_pending_challenge(&mut guard.config);
             save_config(&guard.config)?;
             matching
         };
@@ -1001,6 +1149,7 @@ impl AppState {
                 return Ok(0);
             }
             guard.config.passages.clear();
+            Self::prune_orphaned_pending_challenge(&mut guard.config);
             save_config(&guard.config)?;
             count
         };
@@ -1015,6 +1164,21 @@ impl AppState {
                 return Err("Unlock Type Toll first to edit existing passages.".into());
             }
             let passage = guard.config.update_passage(id, title, text)?;
+            if let Some(PendingChallenge {
+                kind:
+                    PendingChallengeKind::Passage {
+                        passage_id,
+                        passage_title,
+                        passage_text,
+                    },
+                ..
+            }) = guard.config.pending_challenge.as_mut()
+            {
+                if passage_id == id {
+                    *passage_title = passage.title.clone();
+                    *passage_text = passage.text.clone();
+                }
+            }
             save_config(&guard.config)?;
             passage
         };
@@ -1033,6 +1197,7 @@ impl AppState {
             if guard.config.passages.len() == before {
                 return Err("Passage not found".into());
             }
+            Self::prune_orphaned_pending_challenge(&mut guard.config);
             save_config(&guard.config)?;
         }
         self.notify_all();
@@ -1149,6 +1314,7 @@ impl AppState {
                 .config
                 .mcq_questions
                 .retain(|q| q.batch_id.as_deref() != Some(batch_id));
+            Self::prune_orphaned_pending_challenge(&mut guard.config);
             save_config(&guard.config)?;
             matching
         };
@@ -1167,6 +1333,7 @@ impl AppState {
                 return Ok(0);
             }
             guard.config.mcq_questions.clear();
+            Self::prune_orphaned_pending_challenge(&mut guard.config);
             save_config(&guard.config)?;
             count
         };
@@ -1185,6 +1352,7 @@ impl AppState {
             if guard.config.mcq_questions.len() == before {
                 return Err("MC question not found".into());
             }
+            Self::prune_orphaned_pending_challenge(&mut guard.config);
             save_config(&guard.config)?;
         }
         self.notify_all();
@@ -1573,15 +1741,37 @@ mod tests {
         assert_eq!(partial.correct_indices.len(), 2);
         assert!(state.is_locked());
 
-        // Exact selection of both correct answers unlocks immediately
+        // Reloading before completing the explanation keeps the same wrong-state challenge
         let IssuedChallenge::Mcq {
-            challenge_id: cid2,
-            options: opts2,
+            challenge_id: reloaded_cid,
+            answered_wrong,
             ..
         } = state.issue_challenge().unwrap()
         else {
             panic!("expected mcq");
         };
+        assert_eq!(reloaded_cid, cid1);
+        assert!(answered_wrong);
+
+        // Complete the explanation fallback to advance to the next challenge
+        assert!(state
+            .submit_challenge(&cid1, &partial.explanation, Some(5))
+            .unwrap()
+            .passed);
+        state.lock("manual");
+
+        // Exact selection of both correct answers unlocks immediately
+        let IssuedChallenge::Mcq {
+            challenge_id: cid2,
+            options: opts2,
+            answered_wrong: aw2,
+            ..
+        } = state.issue_challenge().unwrap()
+        else {
+            panic!("expected mcq");
+        };
+        assert_ne!(cid2, cid1);
+        assert!(!aw2);
         let both_right: Vec<usize> = opts2
             .iter()
             .enumerate()
@@ -1707,6 +1897,12 @@ mod tests {
         let res1 = state.submit_mcq_answer(&cid1, vec![wrong_idx], Some(5)).unwrap();
         assert!(!res1.correct);
 
+        // Finish explanation fallback so the next challenge can be issued
+        assert!(state
+            .submit_challenge(&cid1, &res1.explanation, Some(5))
+            .unwrap()
+            .passed);
+
         // 2nd attempt: right
         let IssuedChallenge::Mcq {
             challenge_id: cid2,
@@ -1765,6 +1961,236 @@ mod tests {
 
         // Replaying the same challenge_id must fail
         assert!(state.complete_voice_challenge(&challenge_id, 5).is_err());
+    }
+
+    #[test]
+    fn pending_challenge_stays_consistent_across_reloads_locks_and_restarts() {
+        let mut cfg = test_config(true);
+        cfg.add_passage(
+            "Passage Two",
+            "This is a second passage that is plenty long enough to pass validation.",
+        )
+        .unwrap();
+        cfg.add_passage(
+            "Passage Three",
+            "This is a third passage that is also plenty long enough to pass validation.",
+        )
+        .unwrap();
+        let mcq_lines = concat!(
+            r#"<question>Question One?</question><a correct="true">Right 1</a><a>Wrong 1A</a><a>Wrong 1B</a><explanation>Explanation one is definitely longer than twenty characters.</explanation>"#,
+            "\n",
+            r#"<question>Question Two?</question><a correct="true">Right 2</a><a>Wrong 2A</a><a>Wrong 2B</a><explanation>Explanation two is definitely longer than twenty characters.</explanation>"#
+        );
+
+        let state = AppState::new(cfg);
+        assert_eq!(state.add_mcq_questions_bulk(mcq_lines, None).unwrap().added_count, 2);
+
+        let first = state.issue_challenge().unwrap();
+        let first_json = serde_json::to_string(&first).unwrap();
+
+        // Repeated calls (multiple tabs, browsers, app modal reloads) return the exact same challenge
+        for _ in 0..15 {
+            let again = state.issue_challenge().unwrap();
+            assert_eq!(serde_json::to_string(&again).unwrap(), first_json);
+        }
+
+        // Lock events must NOT clear or reroll the pending challenge
+        state.lock("screen_lock");
+        let after_lock = state.issue_challenge().unwrap();
+        assert_eq!(serde_json::to_string(&after_lock).unwrap(), first_json);
+
+        // Persisting config to JSON and recreating AppState (app restart) preserves exact same challenge
+        let persisted_json = {
+            let guard = state.inner.read().unwrap();
+            assert!(guard.config.pending_challenge.is_some());
+            serde_json::to_string(&guard.config).unwrap()
+        };
+        let reloaded_cfg: AppConfig = serde_json::from_str(&persisted_json).unwrap();
+        let restarted = AppState::new(reloaded_cfg);
+        let after_restart = restarted.issue_challenge().unwrap();
+        assert_eq!(serde_json::to_string(&after_restart).unwrap(), first_json);
+
+        // Completing the challenge clears it and advances to a different item
+        let first_id = match &after_restart {
+            IssuedChallenge::Passage {
+                challenge_id,
+                passage_text,
+                ..
+            } => {
+                assert!(restarted
+                    .submit_challenge(challenge_id, passage_text, Some(5))
+                    .unwrap()
+                    .passed);
+                challenge_id.clone()
+            }
+            IssuedChallenge::Mcq {
+                challenge_id,
+                options,
+                ..
+            } => {
+                let right_idx = options
+                    .iter()
+                    .position(|o| o.starts_with("Right "))
+                    .unwrap();
+                let res = restarted
+                    .submit_mcq_answer(challenge_id, vec![right_idx], Some(5))
+                    .unwrap();
+                assert!(res.correct);
+                challenge_id.clone()
+            }
+        };
+
+        // Re-submitting the completed challenge from another stale tab must fail
+        assert!(restarted.submit_challenge(&first_id, "anything", Some(5)).is_err());
+
+        let next = restarted.issue_challenge().unwrap();
+        let next_id = match &next {
+            IssuedChallenge::Passage { challenge_id, .. }
+            | IssuedChallenge::Mcq { challenge_id, .. } => challenge_id.clone(),
+        };
+        assert_ne!(next_id, first_id);
+        assert_ne!(serde_json::to_string(&next).unwrap(), first_json);
+    }
+
+    #[test]
+    fn wrong_mcq_state_persists_across_reloads_and_restarts_until_explanation_completed() {
+        let mut cfg = AppConfig::default();
+        cfg.onboarding_complete = true;
+        cfg.passages.clear();
+        let mcq_lines = concat!(
+            r#"<question>First persistent MCQ?</question><a correct="true">Correct A</a><a>Wrong A1</a><a>Wrong A2</a><explanation>Explanation A must be typed or read aloud before advancing.</explanation>"#,
+            "\n",
+            r#"<question>Second persistent MCQ?</question><a correct="true">Correct B</a><a>Wrong B1</a><a>Wrong B2</a><explanation>Explanation B must be typed or read aloud before advancing.</explanation>"#
+        );
+        let state = AppState::new(cfg);
+        assert_eq!(state.add_mcq_questions_bulk(mcq_lines, None).unwrap().added_count, 2);
+
+        let IssuedChallenge::Mcq {
+            challenge_id,
+            options,
+            answered_wrong,
+            explanation,
+            correct_indices,
+            ..
+        } = state.issue_challenge().unwrap()
+        else {
+            panic!("expected mcq");
+        };
+        // Unanswered MCQ must never leak correct answers or explanation
+        assert!(!answered_wrong);
+        assert!(explanation.is_none());
+        assert!(correct_indices.is_empty());
+
+        let wrong_idx = options.iter().position(|o| o.starts_with("Wrong ")).unwrap();
+        let wrong_res = state
+            .submit_mcq_answer(&challenge_id, vec![wrong_idx], Some(5))
+            .unwrap();
+        assert!(!wrong_res.correct);
+
+        // Reloading / opening in another browser or app restores the exact wrong state + explanation
+        let persisted_json = {
+            let guard = state.inner.read().unwrap();
+            serde_json::to_string(&guard.config).unwrap()
+        };
+        let restarted = AppState::new(serde_json::from_str(&persisted_json).unwrap());
+        let IssuedChallenge::Mcq {
+            challenge_id: cid_after,
+            options: opts_after,
+            answered_wrong: aw_after,
+            selected_indices: sel_after,
+            correct_indices: corr_after,
+            explanation: exp_after,
+            ..
+        } = restarted.issue_challenge().unwrap()
+        else {
+            panic!("expected mcq");
+        };
+        assert_eq!(cid_after, challenge_id);
+        assert_eq!(opts_after, options);
+        assert!(aw_after);
+        assert_eq!(sel_after, vec![wrong_idx]);
+        assert_eq!(corr_after, wrong_res.correct_indices);
+        assert_eq!(exp_after.as_deref(), Some(wrong_res.explanation.as_str()));
+
+        // Re-guessing on the reloaded/restarted challenge is still blocked
+        assert!(restarted
+            .submit_mcq_answer(&cid_after, wrong_res.correct_indices.clone(), Some(5))
+            .is_err());
+
+        // Completing the explanation unlocks and lets the next challenge advance cleanly
+        assert!(restarted
+            .submit_challenge(&cid_after, &wrong_res.explanation, Some(5))
+            .unwrap()
+            .passed);
+        let IssuedChallenge::Mcq {
+            challenge_id: next_cid,
+            answered_wrong: next_aw,
+            explanation: next_exp,
+            ..
+        } = restarted.issue_challenge().unwrap()
+        else {
+            panic!("expected next mcq");
+        };
+        assert_ne!(next_cid, challenge_id);
+        assert!(!next_aw);
+        assert!(next_exp.is_none());
+    }
+
+    #[test]
+    fn editing_or_deleting_pinned_passage_while_unlocked_syncs_pending_challenge() {
+        let mut cfg = test_config(false);
+        cfg.add_passage(
+            "Backup Passage",
+            "A backup passage that remains available if the first one is deleted.",
+        )
+        .unwrap();
+        let state = AppState::new(cfg);
+
+        let IssuedChallenge::Passage {
+            challenge_id,
+            passage_title,
+            ..
+        } = state.issue_challenge().unwrap()
+        else {
+            panic!("expected passage");
+        };
+
+        let pinned_id = state
+            .snapshot()
+            .passages
+            .into_iter()
+            .find(|p| p.title == passage_title)
+            .unwrap()
+            .id;
+
+        // Editing updates the pinned challenge text in place
+        let updated_text = "Updated passage text that is certainly longer than twenty chars.";
+        state
+            .update_passage(&pinned_id, "Updated Title", updated_text)
+            .unwrap();
+        let IssuedChallenge::Passage {
+            challenge_id: cid_after_edit,
+            passage_title: title_after_edit,
+            passage_text: text_after_edit,
+            ..
+        } = state.issue_challenge().unwrap()
+        else {
+            panic!("expected passage");
+        };
+        assert_eq!(cid_after_edit, challenge_id);
+        assert_eq!(title_after_edit, "Updated Title");
+        assert_eq!(text_after_edit, updated_text);
+
+        // Deleting the pinned passage clears it so the remaining passage is served
+        state.remove_passage(&pinned_id).unwrap();
+        let IssuedChallenge::Passage {
+            challenge_id: cid_after_delete,
+            ..
+        } = state.issue_challenge().unwrap()
+        else {
+            panic!("expected remaining passage");
+        };
+        assert_ne!(cid_after_delete, challenge_id);
     }
 }
 

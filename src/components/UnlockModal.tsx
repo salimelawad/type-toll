@@ -93,9 +93,9 @@ export function UnlockModal({ remainingSeconds, voiceConfig, onClose, onTimeAdde
       .catch(() => {});
   }, []);
 
-  const loadFresh = useCallback((clearBanner = true) => {
+  const loadFresh = useCallback((clearBanner = true, keepError = false) => {
     api.stopVoiceReading(challengeIdRef.current).catch(() => {});
-    setErrorMsg(null);
+    if (!keepError) setErrorMsg(null);
     if (clearBanner) setSuccessMsg(null);
     setTyped("");
     setSelectedOptions([]);
@@ -107,7 +107,23 @@ export function UnlockModal({ remainingSeconds, voiceConfig, onClose, onTimeAdde
     autoSubmittedChallengeRef.current = null;
     api
       .issueChallenge()
-      .then(setChallenge)
+      .then((ch) => {
+        setChallenge(ch);
+        if (ch.kind === "mcq" && ch.answeredWrong && ch.explanation) {
+          setSelectedOptions(ch.selectedIndices ?? []);
+          setMcqResult({
+            correct: false,
+            unlocked: false,
+            addedMinutes: 0,
+            remainingSeconds: null,
+            correctIndices: ch.correctIndices ?? [],
+            explanation: ch.explanation,
+            targetLen: ch.targetLen ?? ch.explanation.length,
+            maxAllowedErrors:
+              ch.maxAllowedErrors ?? Math.floor((ch.explanation.length * 5) / 100),
+          });
+        }
+      })
       .catch((err) => setErrorMsg(String(err)));
   }, []);
 
@@ -306,7 +322,11 @@ export function UnlockModal({ remainingSeconds, voiceConfig, onClose, onTimeAdde
         onTimeAdded(res.addedMinutes);
       }
     } catch (err) {
-      setErrorMsg(String(err));
+      const msg = String(err);
+      setErrorMsg(msg);
+      if (/already answered incorrectly|already completed/i.test(msg)) {
+        loadFresh(false, true);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -332,7 +352,11 @@ export function UnlockModal({ remainingSeconds, voiceConfig, onClose, onTimeAdde
       }
     } catch (err) {
       autoSubmittedChallengeRef.current = null;
-      setErrorMsg(String(err));
+      const msg = String(err);
+      setErrorMsg(msg);
+      if (/already completed|no longer active/i.test(msg)) {
+        loadFresh(false, true);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -930,7 +954,7 @@ export function UnlockModal({ remainingSeconds, voiceConfig, onClose, onTimeAdde
                   ? inputMode === "read"
                     ? `Auto-unlocks +${minutes} min when finished reading`
                     : `Auto-unlocks +${minutes} min at full length (or Ctrl + Enter)`
-                  : "Shuffled choices every attempt"}
+                  : "Complete this question to advance to the next one"}
               </span>
               <div style={{ display: "flex", gap: 8 }}>
                 {remainingSeconds && remainingSeconds > 0 && (
